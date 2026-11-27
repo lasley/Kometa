@@ -67,6 +67,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 
 - `modules/mediabrowser.py`, `modules/silo.py`: the Jellyfin, Emby, and Silo `token` now goes only to the server that `url` names. An image download from another host, and a redirect to another host, port, or scheme, no longer carry it. The warning names the address to use as `url`.
+- `modules/logs.py`: a registered secret such as an API key could appear in clear in the console and in `logs/meta.log`. With `--log-requests`, the request lines of libraries such as `tmdbapis` and `urllib3` skipped the redaction. In every mode, the traceback text of a log record was not redacted. Both now show `(redacted)`. Logs from earlier versions can still hold a secret.
 
 ### Docs
 

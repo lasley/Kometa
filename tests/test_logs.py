@@ -4,9 +4,16 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
+from collections.abc import Iterator
+from pathlib import Path
+from typing import TYPE_CHECKING, cast
 from unittest.mock import MagicMock
 
 import pytest
+
+if TYPE_CHECKING:
+    from modules.logs import MyLogger
 
 
 class TestMyLogger:
@@ -133,6 +140,31 @@ class TestMyLogger:
         assert capsys.readouterr().out == ""
 
 
+REQUEST_LOG_SECRET = "fake secret+key"  # quote form: fake%20secret%2Bkey. quote_plus form: fake+secret%2Bkey.
+
+
+class _CountingText:
+    """A log argument that counts how many times the logging module converts it to text."""
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+        self.conversions = 0
+
+    def __str__(self) -> str:
+        self.conversions += 1
+        return self._text
+
+
+class _BrokenText:
+    """A log argument that cannot be converted to text."""
+
+    def __repr__(self) -> str:
+        raise ValueError("no text")
+
+    def __str__(self) -> str:
+        raise ValueError("no text")
+
+
 class TestSecretRedaction:
     @pytest.fixture
     def logger(self):
@@ -167,6 +199,215 @@ class TestSecretRedaction:
         logger.secret("my token+key")
         text = "raw=my token+key encoded=my%20token%2Bkey query=my+token%2Bkey"
         assert logger.redact(text) == "raw=(redacted) encoded=(redacted) query=(redacted)"
+
+    # --log-requests puts the Kometa handlers on the root logger, so records of third-party loggers reach them
+    # without MyLogger._log() and its redaction.
+
+    @pytest.fixture
+    def request_logger(self, tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[MyLogger]:
+        """A real ``MyLogger`` with the request log on, so that its handlers sit on the root logger.
+
+        An indirect parameter sets ``is_debug``; it is on when a test does not set it. pytest gives the setup phase and
+        the call phase different capture streams, so the console handler gets a stream that writes to the ``sys.stderr``
+        of the moment. That is the stream that the test reads.
+        """
+        from modules.logs import MyLogger
+
+        root = logging.getLogger()
+        level, handlers = root.level, list(root.handlers)
+        log = MyLogger("kometa-test-request-log", str(tmp_path), 100, "=", True, getattr(request, "param", True), False, True)
+
+        class _StderrOfTheMoment:
+            def write(self, text: str) -> int:
+                return sys.stderr.write(text)
+
+            def flush(self) -> None:
+                sys.stderr.flush()
+
+        cast(logging.StreamHandler, log._logger.handlers[-1]).setStream(_StderrOfTheMoment())
+        # pytest can keep a handler of its own on the root logger. The Kometa handler must see each record first.
+        root.handlers.insert(0, root.handlers.pop())
+        try:
+            yield log
+        finally:
+            for handler in list(root.handlers):
+                if handler not in handlers:
+                    root.removeHandler(handler)
+                    handler.close()
+            if log.main_handler is not None:
+                log.main_handler.close()
+            root.setLevel(level)
+
+    @pytest.mark.parametrize("value", ["fake secret+key", "fake%20secret%2Bkey", "fake+secret%2Bkey"], ids=["raw", "quote", "quote_plus"])
+    def test_third_party_record_is_redacted_on_console_and_in_log_file(self, request_logger: MyLogger, tmp_path: Path, capsys: pytest.CaptureFixture[str], value: str) -> None:
+        request_logger.secret(REQUEST_LOG_SECRET)
+        request_logger.add_main_handler()
+        logging.getLogger("tmdbapis.api3").debug(f"Request Params: {{'api_key': '{value}'}}")
+        request_logger.remove_main_handler()
+
+        console = capsys.readouterr().err
+        contents = (tmp_path / "logs" / "meta.log").read_text(encoding="utf-8")
+        assert "Request Params: {'api_key': '(redacted)'}" in console
+        assert "Request Params: {'api_key': '(redacted)'}" in contents
+        assert value not in console
+        assert value not in contents
+
+    def test_third_party_record_with_arguments_is_formatted_then_redacted(self, request_logger: MyLogger, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        status = _CountingText("HTTP/1.1")
+        request_logger.secret(REQUEST_LOG_SECRET)
+        request_logger.add_main_handler()
+        # urllib3 builds its request line from arguments, and the key sits in one of them.
+        logging.getLogger("urllib3.connectionpool").debug('%s://%s:%s "%s %s %s"', "https", "api.example.test", 443, "GET", f"/3/movie/550?api_key={REQUEST_LOG_SECRET}", status)
+        logging.getLogger("tmdbapis.api3").debug("Request Params: %(api_key)s", {"api_key": REQUEST_LOG_SECRET})
+        request_logger.remove_main_handler()
+
+        console = capsys.readouterr().err
+        contents = (tmp_path / "logs" / "meta.log").read_text(encoding="utf-8")
+        line = 'https://api.example.test:443 "GET /3/movie/550?api_key=(redacted) HTTP/1.1"'
+        assert console.count(line) == 1
+        assert line in contents
+        assert "Request Params: (redacted)" in console  # A mapping as the only argument.
+        assert "Request Params: (redacted)" in contents
+        assert REQUEST_LOG_SECRET not in console
+        assert "Logging error" not in console
+        assert status.conversions == 1  # Two Kometa handlers saw the record. Only the first one formatted it.
+
+    @pytest.mark.parametrize(
+        ("message", "args", "shown"),
+        [
+            ("Request Params: %s %s", ({"api_key": REQUEST_LOG_SECRET},), ("Request Params: %s %s {", "{'api_key': '(redacted)'}")),  # The arguments do not match the message.
+            ({"api_key": REQUEST_LOG_SECRET}, (), ("{'api_key': '(redacted)'}",)),  # The message is not a string.
+        ],
+        ids=["arguments", "message"],
+    )
+    def test_record_with_odd_message_or_arguments_is_still_written(self, request_logger: MyLogger, capsys: pytest.CaptureFixture[str], message: object, args: tuple[object, ...], shown: tuple[str, ...]) -> None:
+        request_logger.secret(REQUEST_LOG_SECRET)
+        logging.getLogger("tmdbapis.api3").debug(message, *args)
+
+        console = capsys.readouterr().err
+        assert all(text in console for text in shown)
+        assert REQUEST_LOG_SECRET not in console  # The error report of the logging module shows the arguments in clear.
+        assert "Logging error" not in console
+
+    def test_kometa_line_keeps_its_format_next_to_a_third_party_line(self, request_logger: MyLogger, capsys: pytest.CaptureFixture[str]) -> None:
+        request_logger.secret(REQUEST_LOG_SECRET)
+        request_logger.info(f"| Movies Library {REQUEST_LOG_SECRET}")  # A Kometa line through MyLogger keeps its left border.
+        logging.getLogger("tmdbapis.api3").debug(f"Request URL: https://api.example.test/3/movie?api_key={REQUEST_LOG_SECRET}")
+
+        console = capsys.readouterr().err.splitlines()
+        assert "| Movies Library (redacted)".ljust(98) in console
+        assert f"| {'Request URL: https://api.example.test/3/movie?api_key=(redacted)'.ljust(98)} |" in console
+        assert REQUEST_LOG_SECRET not in "\n".join(console)
+
+    @pytest.mark.parametrize("path", ["third_party", "kometa", "cached", "stack"])
+    def test_traceback_and_stack_text_are_redacted(self, request_logger: MyLogger, tmp_path: Path, capsys: pytest.CaptureFixture[str], path: str) -> None:
+        request_logger.secret(REQUEST_LOG_SECRET)
+        request_logger.add_main_handler()
+        encoded = "fake+secret%2Bkey"  # The quote_plus form of the placeholder.
+        try:
+            raise RuntimeError(f"GET https://api.example.test/?api_key={encoded} failed")
+        except RuntimeError as error:
+            if path == "third_party":
+                logging.getLogger("tmdbapis.api3").error("TMDb request failed", exc_info=True)
+            elif path == "kometa":
+                request_logger.critical("Uncaught Exception", exc_info=(type(error), error, error.__traceback__))  # The call that kometa.py makes.
+            else:
+                text = f"Traceback (most recent call last):\nRuntimeError: {error}"
+                record = logging.LogRecord("tmdbapis.api3", logging.ERROR, __file__, 1, "TMDb request failed", (), None, sinfo=text if path == "stack" else None)
+                if path == "cached":
+                    record.exc_text = text
+                logging.getLogger("tmdbapis.api3").handle(record)
+        request_logger.remove_main_handler()
+
+        console = capsys.readouterr().err
+        contents = (tmp_path / "logs" / "meta.log").read_text(encoding="utf-8")
+        line = "RuntimeError: GET https://api.example.test/?api_key=(redacted) failed"
+        assert line in console  # The traceback stays.
+        assert line in contents
+        assert encoded not in console + contents
+
+    @pytest.mark.parametrize("request_logger", [False], indirect=True, ids=["console_at_info"])
+    def test_debug_third_party_record_is_redacted_in_the_log_file_only(self, request_logger: MyLogger, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        request_logger.secret(REQUEST_LOG_SECRET)
+        request_logger.add_main_handler()
+        logging.getLogger("tmdbapis.api3").debug(f"Request Params: {{'api_key': '{REQUEST_LOG_SECRET}'}}")
+        request_logger.remove_main_handler()
+
+        assert capsys.readouterr().err == ""  # Without debug, the console does not show the line.
+        contents = (tmp_path / "logs" / "meta.log").read_text(encoding="utf-8")
+        assert "Request Params: {'api_key': '(redacted)'}" in contents
+        assert REQUEST_LOG_SECRET not in contents
+
+    def test_secret_that_contains_the_marker_text_is_redacted(self, request_logger: MyLogger, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        password = "demo(redacted)tail"
+        request_logger.secret(password)
+        request_logger.add_main_handler()
+        logging.getLogger("tmdbapis.api3").debug(f"Authorization: {password}")
+        request_logger.remove_main_handler()
+
+        console = capsys.readouterr().err
+        contents = (tmp_path / "logs" / "meta.log").read_text(encoding="utf-8")
+        assert "Authorization: (redacted)" in console
+        assert "Authorization: (redacted)" in contents
+        assert password not in console + contents
+
+    def test_each_handler_writes_the_same_text_and_a_kometa_line_is_not_redacted_twice(self, request_logger: MyLogger, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        request_logger.secret("red")  # Part of the marker text, so a second pass would expand the marker.
+        request_logger.add_main_handler()
+        request_logger.info("| Kometa color red")
+        logging.getLogger("tmdbapis.api3").debug("Third-party color red")
+        request_logger.remove_main_handler()
+
+        console = capsys.readouterr().err
+        contents = (tmp_path / "logs" / "meta.log").read_text(encoding="utf-8")
+        assert "| Kometa color (redacted)".ljust(98) in console.splitlines()
+        assert "| Kometa color (redacted)" in contents
+        assert f"| {'Third-party color (redacted)'.ljust(98)} |" in console.splitlines()
+        assert "Third-party color (redacted)" in contents
+
+    @pytest.mark.parametrize("path", ["exception", "cached_text"])
+    def test_record_that_cannot_be_redacted_is_written_as_redacted(self, request_logger: MyLogger, capsys: pytest.CaptureFixture[str], path: str) -> None:
+        request_logger.secret(REQUEST_LOG_SECRET)
+        encoded = "fake+secret%2Bkey"
+        message = f"Request Params: api_key={REQUEST_LOG_SECRET} %s"
+        try:
+            raise RuntimeError(f"GET https://api.example.test/?api_key={encoded} failed")
+        except RuntimeError as error:
+            if path == "exception":
+                logging.getLogger("tmdbapis.api3").error(message, _BrokenText(), exc_info=True)
+            else:
+                record = logging.LogRecord("tmdbapis.api3", logging.ERROR, __file__, 1, message, (_BrokenText(),), None)
+                record.exc_text = f"Traceback (most recent call last):\nRuntimeError: {error}"
+                record.stack_info = f"Stack (most recent call last):\nRuntimeError: {error}"
+                logging.getLogger("tmdbapis.api3").handle(record)
+
+        # The line is written. The message, the traceback and the stack are withheld, and no logging error is reported.
+        assert capsys.readouterr().err.splitlines() == ["(redacted)"]
+
+    def test_kometa_line_with_arguments_is_formatted_then_redacted_once(self, request_logger: MyLogger, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        request_logger.secret("red")  # Part of the marker text, so a second pass would expand the marker. It is registered first on purpose.
+        request_logger.secret(REQUEST_LOG_SECRET)
+        request_logger.add_main_handler()
+        request_logger.info("| Kometa color red %s", "OK")
+        request_logger.info("Key: %s count %d", REQUEST_LOG_SECRET, 3)  # The secret sits in an argument.
+        request_logger.remove_main_handler()
+
+        console = "\n".join(capsys.readouterr().err.splitlines())
+        contents = (tmp_path / "logs" / "meta.log").read_text(encoding="utf-8")
+        assert "| Kometa color (redacted) OK".ljust(98) in console
+        assert "| Kometa color (redacted) OK" in contents
+        assert "Key: (redacted) count 3" in console
+        assert "Key: (redacted) count 3" in contents
+        assert REQUEST_LOG_SECRET not in console + contents
+
+    def test_foreign_values_under_the_mark_names_do_not_skip_redaction(self, request_logger: MyLogger, capsys: pytest.CaptureFixture[str]) -> None:
+        request_logger.secret(REQUEST_LOG_SECRET)
+        # Only the logger and the filter can mark a record. A truthy value with the same name means nothing.
+        logging.getLogger("tmdbapis.api3").debug(f"Request Params: {{'api_key': '{REQUEST_LOG_SECRET}'}}", extra={"_kometa_message_redacted": True, "_kometa_record_prepared": 1})
+
+        console = capsys.readouterr().err
+        assert "Request Params: {'api_key': '(redacted)'}" in console
+        assert REQUEST_LOG_SECRET not in console
 
 
 class TestTracebackSuppression:

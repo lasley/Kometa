@@ -91,6 +91,53 @@ class BufferedRotatingFileHandler(RotatingFileHandler):
         super().close()
 
 
+# ``_log()`` sets the first mark on a record whose message it redacted. The filter sets the second on a record that it
+# prepared. Both hold an object, so only that object can make the mark count, and a marked record cannot be pickled.
+_MESSAGE_REDACTED = "_kometa_message_redacted"
+_RECORD_PREPARED = "_kometa_record_prepared"
+
+
+class RedactingFilter(logging.Filter):
+    """Redacts the registered secrets in a record before a handler formats it.
+
+    ``MyLogger._log()`` redacts a line that has no arguments and marks the record. The filter redacts every other
+    record: a line with arguments, and any record with ``--log-requests``, because the Kometa handlers are then on the
+    root logger and a record of a third-party logger reaches them without ``_log()``. The message is formatted with
+    its arguments first, because a secret can be in an argument. The first handler of a logger prepares a record, so
+    the other handlers write the same text.
+    """
+
+    def __init__(self, owner: "MyLogger") -> None:
+        super().__init__()
+        self._owner = owner
+        self._exception_formatter = logging.Formatter()
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if getattr(record, _RECORD_PREPARED, None) is self:  # Another handler of this logger prepared the record.
+            return True
+        try:
+            if getattr(record, _MESSAGE_REDACTED, None) is not self._owner:
+                try:
+                    message = record.getMessage()
+                except Exception:
+                    # The message and the arguments do not format together. Show both, because the logging module
+                    # prints them in clear when it reports the error.
+                    message = f"{record.msg} {record.args}"
+                record.msg = self._owner.redact(message)
+            record.args = ()
+            if record.exc_text:
+                record.exc_text = self._owner.redact(record.exc_text)
+            elif record.exc_info:
+                record.exc_text = self._owner.redact(self._exception_formatter.formatException(record.exc_info))
+            if record.stack_info:
+                record.stack_info = self._owner.redact(record.stack_info)
+        except Exception:
+            # Redaction must not stop a log line. A text that cannot be redacted is not written.
+            record.msg, record.args, record.exc_info, record.exc_text, record.stack_info = "(redacted)", (), None, None, None
+        setattr(record, _RECORD_PREPARED, self)
+        return True
+
+
 class MyLogger:
     def __init__(self, logger_name, default_dir, screen_width, separating_character, ignore_ghost, is_debug, is_trace, log_requests):
         self.logger_name = logger_name
@@ -118,9 +165,11 @@ class MyLogger:
             os.makedirs(self.log_dir, exist_ok=True)
         self._logger = logging.getLogger(None if self.log_requests else self.logger_name)
         self._logger.setLevel(logging.DEBUG)
+        self._redaction = RedactingFilter(self)
 
         cmd_handler = logging.StreamHandler()
         cmd_handler.setLevel(logging.DEBUG if self.is_debug or self.is_trace else logging.INFO)
+        cmd_handler.addFilter(self._redaction)
 
         self._logger.addHandler(cmd_handler)
 
@@ -130,6 +179,7 @@ class MyLogger:
     def _get_handler(self, log_file, count=3):
         _handler = BufferedRotatingFileHandler(log_file, delay=True, mode="w", backupCount=count, encoding="utf-8")
         _handler.namer = log_namer
+        _handler.addFilter(self._redaction)
         self._formatter(handler=_handler)
         if os.path.isfile(log_file):
             self._logger.removeHandler(_handler)
@@ -348,7 +398,8 @@ class MyLogger:
                     self._formatter(log_only=True, space=True)
             log_only = True
         else:
-            msg = self.redact(msg)
+            if not args:
+                msg = self.redact(msg)
             try:
                 if not _srcfile:
                     raise ValueError
@@ -361,6 +412,8 @@ class MyLogger:
                 elif not isinstance(exc_info, tuple):
                     exc_info = sys.exc_info()
             record = self._logger.makeRecord(self._logger.name, level, fn, lno, msg, args, exc_info, func, extra, sinfo)
+            if not args:  # With arguments, RedactingFilter formats the message first and redacts it once.
+                setattr(record, _MESSAGE_REDACTED, self)
             self._logger.handle(record)
         if trace or log_only or msg.startswith("|"):
             self._formatter()
